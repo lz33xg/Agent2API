@@ -147,6 +147,48 @@ pub(in super::super) async fn forward_with_providers(
     )?;
     let candidates = upstream::native_payload::filter_candidates(&ctx, candidates)?;
     let candidates = filter_by_privacy_unsupported_endpoint(&ctx, candidates)?;
+    // ── 带图请求按图片能力过滤候选 ──────────────────────────────
+    // 请求内容含图片时，只保留确认支持图片输入的候选（生效能力位 = 用户覆盖 >
+    // 上游声明 > models.dev）。纯文本请求与路由组（组内已有 RequestNeeds 过滤）
+    // 不经过这里；没有一家确认支持时保留原候选链，交给图片兼容规则处理。
+    let candidates = if ctx.images.is_none()
+        && !ctx.embeddings
+        && !ctx.tts
+        && !ctx.rerank
+        && ctx.decision.is_none()
+        && ctx.routing.group.is_none()
+        && ctx.pinned_account.is_none()
+        && !ctx.ignore_model_gate
+        && !ctx.compact_routed
+        && !ctx.title_routed
+        && upstream::image_route::request_has_images(ctx.body)
+    {
+        let selection = upstream::image_route::select_image_candidates(candidates, |provider| {
+            upstream::image_route::provider_image_support(provider, &model)
+        });
+        if !selection.skipped.is_empty() || selection.fallback {
+            let detail: Vec<String> = selection
+                .skipped
+                .iter()
+                .map(|(provider, support)| format!("{provider}（{}）", upstream::image_route::skip_reason(*support)))
+                .collect();
+            logging::verbose(
+                "[Upstream]",
+                &format!(
+                    "带图请求按图片能力过滤候选：跳过 {}；保留 {}",
+                    if detail.is_empty() { "无".to_string() } else { detail.join("、") },
+                    if selection.fallback {
+                        "无确认支持图片的候选，沿用原候选链".to_string()
+                    } else {
+                        selection.candidates.join(" / ")
+                    },
+                ),
+            );
+        }
+        selection.candidates
+    } else {
+        candidates
+    };
     // 候选链已是 id 空间（`route_for_forward` 的返回值，见 router 的模块头）：
     // 内置家与自定义家的 id 同列，自定义 id 直接透传给选路与分派。
     let provider_ids: Vec<&str> = candidates.iter().map(String::as_str).collect();
