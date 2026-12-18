@@ -85,6 +85,7 @@ pub(crate) mod error_policy;
 mod error_policy_finish;
 mod error_policy_send;
 pub(crate) mod vision_compat;
+mod image_route;
 pub(crate) mod web_tools;
 
 use std::collections::HashMap;
