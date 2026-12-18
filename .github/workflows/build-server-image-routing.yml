@@ -1,0 +1,82 @@
+name: build-server-image-routing
+
+# 本地 fork 的自包含构建：不依赖 Agent2Builder 构建仓库。
+# 产出 Windows 服务端包 agent2api-server-windows-amd64.zip（exe + ui\ + install-service.ps1），
+# 附带 .sha256，并发布为本仓库的预发布 Release。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag（默认 image-routing-<run_number>）'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  windows-server:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Rust 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri -> ../../target
+
+      # 必须在 desktop-tauri/src-tauri 下跑：target-dir 由该目录的 .cargo/config.toml 决定
+      - name: 构建服务端
+        working-directory: desktop-tauri/src-tauri
+        run: cargo build --release -p agent2api-server --bin agent2api-server
+
+      - name: 打包
+        shell: pwsh
+        run: |
+          $name = "agent2api-server-windows-amd64"
+          $stage = "stage/$name"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item "target/release/agent2api-server.exe" "$stage/"
+          Copy-Item -Recurse "desktop-tauri/ui" "$stage/ui"
+          Copy-Item "packaging/windows/install-service.ps1" "$stage/"
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$name.zip" -Force
+
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File -Encoding ascii "dist/$name.zip.sha256"
+
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-server-amd64
+          path: dist/*
+          if-no-files-found: error
+
+      - name: 发布预发布 Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then tag="image-routing-$GITHUB_RUN_NUMBER"; fi
+          notes=$(cat <<EOF
+          带图请求按图片能力过滤候选提供商（本地构建）。
+
+          - 提交：$GITHUB_SHA
+          - 分支：$GITHUB_REF_NAME
+
+          安装：解压 agent2api-server-windows-amd64.zip 到新目录，运行其中的 install-service.ps1。
+          EOF
+          )
+          gh release create "$tag" dist/agent2api-server-windows-amd64.zip dist/agent2api-server-windows-amd64.zip.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "Agent2API 本地构建 $tag" --notes "$notes"
