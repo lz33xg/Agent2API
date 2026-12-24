@@ -237,6 +237,14 @@ pub(super) fn prepare(
             }
         }
     }
+    // Chat 形态原生出口与 `send_body` 同一口径归一顶层 `stop`（字符串 → 数组）。
+    // 只处理 `WireProtocol::Chat`，Anthropic 用 `stop_sequences`、Gemini 用
+    // `stopSequences`，都不带 Chat 顶层 `stop`。
+    if native.protocol == WireProtocol::Chat {
+        let mut owned = std::borrow::Cow::Owned(body);
+        super::payload::normalize_stop_param(&mut owned);
+        body = owned.into_owned();
+    }
     Ok(super::payload::SendBody {
         body: std::borrow::Cow::Owned(body),
         wire_model,

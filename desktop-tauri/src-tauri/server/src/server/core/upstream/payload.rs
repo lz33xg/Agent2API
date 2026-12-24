@@ -279,6 +279,17 @@ pub(super) async fn send_body<'a>(
             }
             None => Cow::Borrowed(ctx.body),
         };
+    // ── ⓪.5 `stop` 参数类型归一（OpenAI 允许 string | string[]）─────────
+    // 腾讯原生接口的 `Request.Stop` 是 `[]string`，收到字符串报 400/11101
+    // `cannot unmarshal string into Go struct field Request.stop of type []string`。
+    // 放在此处一次归一，后面的提示词 / 脱敏 / 改写与所有出口都拿到归一后的副本。
+    let mut role_base = role_base;
+    if normalize_stop_param(&mut role_base) {
+        logging::verbose(
+            "[Upstream]",
+            &format!("stop 参数归一：非空字符串转数组、空串移除 provider={provider_id}"),
+        );
+    }
     // ── ① 系统提示词层（网关自有提示词：透传 / 替换 / 追加）──────────────
     // 在脱敏**之前**：与参考项目同序（提示词改写 → 脱敏），于是网关提示词
     // 自己万一命中指纹也会被后一层清掉；反过来的话，「刚换上去的那段提示词」
@@ -501,6 +512,44 @@ pub(super) fn outbound_reasoning_of(provider_id: &str, body: &Value) -> Option<S
         None => crate::server::core::providers::adapter::adapter_by_id(provider_id)?
             .outbound_reasoning(body),
     }
+}
+
+/// 把 OpenAI 兼容的 `stop` 参数归一成上游普遍接受的 `string[]` 形态：
+///
+/// - 非空字符串 `s` → `[s]`；
+/// - 空字符串 `""` → 移除 `stop` 字段
+///   （空串截断符容易让上游直接截断或报参数错误，参考 issue #577 口径：空串删除）；
+/// - 数组 / `null` / 其它非字符串值 → 原样不动（已是数组透传；非字符串非数组的
+///   非法类型由上游或参数校验负责报错，不静默篡改）。
+///
+/// 只处理 Chat 形态请求体的顶层 `stop` 字段（Anthropic `stop_sequences`、
+/// Gemini `generationConfig.stopSequences` 不在此改动）。
+///
+/// 返回 `true` 表示本次发生了改写。
+pub(super) fn normalize_stop_param(body: &mut Cow<'_, Value>) -> bool {
+    let Some(stop) = body.get("stop") else {
+        return false;
+    };
+    let Some(text) = stop.as_str() else {
+        return false;
+    };
+    let replacement = if text.is_empty() {
+        None
+    } else {
+        Some(Value::Array(vec![Value::String(text.to_string())]))
+    };
+    let Some(object) = body.to_mut().as_object_mut() else {
+        return false;
+    };
+    match replacement {
+        Some(array) => {
+            object.insert("stop".to_string(), array);
+        }
+        None => {
+            object.remove("stop");
+        }
+    }
+    true
 }
 
 /// 请求体里的消息条数（提示词层的详细日志用；没有 messages 数组时给 0）。
@@ -768,5 +817,34 @@ mod tests {
         let outcome = ReasoningOutcome::default();
         normalize_uninjected_reasoning(&mut body, "raccoon", "sn-deepseek-v4-1-flash-1017", &outcome);
         assert_eq!(body.as_ref(), &json!({ "enable_thinking": false }));
+    }
+
+    #[test]
+    fn stop_param_string_becomes_single_element_array() {
+        let mut body = Cow::Owned(json!({ "model": "m", "stop": "\n\n" }));
+        assert!(normalize_stop_param(&mut body));
+        assert_eq!(body["stop"], json!(["\n\n"]));
+        assert!(!normalize_stop_param(&mut body), "二次归一应为幂等");
+    }
+
+    #[test]
+    fn stop_param_empty_string_is_removed() {
+        let mut body = Cow::Owned(json!({ "model": "m", "stop": "" }));
+        assert!(normalize_stop_param(&mut body));
+        assert!(body.get("stop").is_none());
+        assert!(!normalize_stop_param(&mut body));
+    }
+
+    #[test]
+    fn stop_param_array_null_and_missing_are_untouched() {
+        for original in [
+            json!({ "stop": ["\n\n", "END"] }),
+            json!({ "stop": null }),
+            json!({ "model": "m" }),
+        ] {
+            let mut body = Cow::Owned(original.clone());
+            assert!(!normalize_stop_param(&mut body));
+            assert_eq!(body.as_ref(), &original);
+        }
     }
 }
